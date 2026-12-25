@@ -1,4 +1,4 @@
-// Pantalla de carga Omi Was v1.0 (GTA SA 2.10 arm64)
+// Pantalla de carga Omi Was v1.1 (GTA SA 2.10 arm64)
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <stdint.h>
@@ -12,7 +12,7 @@
 #include <SLES/OpenSLES.h>
 #include <GLES2/gl2.h>
 
-MYMOD(com.grove.carga, OmiWasCarga, 1.0, OmiWas)
+MYMOD(com.grove.carga, OmiWasCarga, 1.1, OmiWas)
 
 struct CRect { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
@@ -45,6 +45,9 @@ static long Milis()
     return (long)(t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
 
+struct Imagen { int x, y, w, h; uint8_t* pix; unsigned int tex; };
+static Imagen img[12];
+
 static bool Cargar()
 {
     FILE* f = fopen("/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/carga.dat", "rb");
@@ -54,30 +57,14 @@ static bool Cargar()
     if(fread(&n, 4, 1, f) != 1 || n != 12) { fclose(f); return false; }
     for(int i = 0; i < n; ++i)
     {
-        int c[4];
-        if(fread(c, 4, 4, f) != 4) { fclose(f); return false; }
-        RwImagen* im = CrearImagen(c[2], c[3], 32);
-        if(!im || !ReservarPixeles(im)) { fclose(f); return false; }
-        for(int fila = 0; fila < c[3]; ++fila)
-            if(fread(im->pixeles + (c[3] - 1 - fila) * im->stride, 4, c[2], f) != (size_t)c[2]) { fclose(f); return false; }
-        int w, h, d, formato;
-        FormatoRaster(im, 4, &w, &h, &d, &formato);
-        void* raster = CrearRaster(w, h, d, formato);
-        if(!raster) { fclose(f); return false; }
-        CopiarARaster(raster, im);
-        BorrarImagen(im);
-        s[i] = { CrearTextura(raster), c[0], c[1], c[2], c[3] };
+        int d[4];
+        if(fread(d, 4, 4, f) != 4) { fclose(f); return false; }
+        size_t bytes = (size_t)d[2] * d[3] * 4;
+        img[i] = { d[0], d[1], d[2], d[3], (uint8_t*)malloc(bytes), 0 };
+        if(fread(img[i].pix, 1, bytes, f) != bytes) { fclose(f); return false; }
     }
     fclose(f);
     return true;
-}
-
-static void Poner(int i)
-{
-    float e = pantalla->alto / 1080.0f;
-    CRect r = { s[i].x * e, s[i].y * e, (s[i].x + s[i].w) * e, (s[i].y + s[i].h) * e };
-    CRGBA blanco = { 255, 255, 255, 255 };
-    Dibujar(&s[i].textura, r, blanco);
 }
 
 // ---- Ruido de VHS ----
@@ -153,7 +140,7 @@ static void* Vigilante(void*)
 #define LISTA GL(glGetIntegerv) GL(glIsEnabled) GL(glEnable) GL(glDisable) GL(glCreateShader) GL(glShaderSource) \
     GL(glCompileShader) GL(glGetShaderiv) GL(glCreateProgram) GL(glAttachShader) GL(glBindAttribLocation) GL(glLinkProgram) \
     GL(glGetProgramiv) GL(glUseProgram) GL(glGetUniformLocation) GL(glUniform1f) GL(glUniform1i) GL(glGenTextures) \
-    GL(glBindTexture) GL(glTexParameteri) GL(glActiveTexture) GL(glCopyTexImage2D) GL(glBindBuffer) GL(glBindFramebuffer) \
+    GL(glTexImage2D) GL(glBlendFunc) GL(glUniform4f) GL(glBindTexture) GL(glTexParameteri) GL(glActiveTexture) GL(glCopyTexImage2D) GL(glBindBuffer) GL(glBindFramebuffer) \
     GL(glVertexAttribPointer) GL(glEnableVertexAttribArray) GL(glDisableVertexAttribArray) GL(glGetVertexAttribiv) \
     GL(glGetVertexAttribPointerv) GL(glDrawArrays) GL(glViewport) GL(glColorMask) GL(glGetBooleanv)
 LISTA
@@ -287,10 +274,94 @@ static void Filtro()
     for(int i = 0; i < 5; ++i) if(estaba[i]) p_glEnable(ajustes[i]);
 }
 
+// ---- Dibujar encima de la carga con OpenGL ----
+static const char* VS2 =
+    "attribute vec2 p; uniform vec4 r; varying vec2 uv;"
+    "void main(){ uv = p; vec2 q = mix(r.xy, r.zw, p); gl_Position = vec4(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0); }";
+static const char* FS2 =
+    "precision mediump float; varying vec2 uv; uniform sampler2D tex; uniform vec4 color; uniform float usa;"
+    "void main(){ gl_FragColor = usa > 0.5 ? texture2D(tex, uv) * color : color; }";
+static GLuint prog2 = 0;
+static GLint uR, uColor, uUsa;
+
+static void Cuadro(float x1, float y1, float x2, float y2, GLuint tex, float gris, float alfa)
+{
+    float W = (float)pantalla->ancho, H = (float)pantalla->alto, e = H / 1080.0f;
+    p_glUniform4f(uR, x1 * e / W, y1 * e / H, x2 * e / W, y2 * e / H);
+    p_glUniform4f(uColor, gris, gris, gris, alfa);
+    p_glUniform1f(uUsa, tex ? 1.0f : 0.0f);
+    if(tex) p_glBindTexture(GL_TEXTURE_2D, tex);
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+static void Imagen_(int i) { Cuadro(img[i].x, img[i].y, img[i].x + img[i].w, img[i].y + img[i].h, img[i].tex, 1, 1); }
+
+static void Dibujos(float p, float osc)
+{
+    static int listo = 0;
+    if(listo < 0 || !CargarGL()) return;
+    GLint progAntes, activa, texAntes, bufAntes, vao = 0;
+    p_glGetIntegerv(GL_CURRENT_PROGRAM, &progAntes);
+    p_glGetIntegerv(GL_ACTIVE_TEXTURE, &activa);
+    p_glActiveTexture(GL_TEXTURE0);
+    p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texAntes);
+    if(p_glBindVertexArray) { p_glGetIntegerv(0x85B5, &vao); p_glBindVertexArray(0); }
+    p_glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bufAntes);
+    if(listo == 0)
+    {
+        GLuint v = Compilar(GL_VERTEX_SHADER, VS2), f = Compilar(GL_FRAGMENT_SHADER, FS2);
+        prog2 = p_glCreateProgram();
+        p_glAttachShader(prog2, v); p_glAttachShader(prog2, f);
+        p_glBindAttribLocation(prog2, 0, "p");
+        p_glLinkProgram(prog2);
+        uR = p_glGetUniformLocation(prog2, "r");
+        uColor = p_glGetUniformLocation(prog2, "color");
+        uUsa = p_glGetUniformLocation(prog2, "usa");
+        for(int i = 0; i < 12; ++i)
+        {
+            p_glGenTextures(1, &img[i].tex);
+            p_glBindTexture(GL_TEXTURE_2D, img[i].tex);
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img[i].w, img[i].h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img[i].pix);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+        listo = 1;
+    }
+    GLboolean mezcla = p_glIsEnabled(GL_BLEND), prof = p_glIsEnabled(GL_DEPTH_TEST),
+              cara = p_glIsEnabled(GL_CULL_FACE), tijera = p_glIsEnabled(GL_SCISSOR_TEST);
+    p_glEnable(GL_BLEND); p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    p_glDisable(GL_DEPTH_TEST); p_glDisable(GL_CULL_FACE); p_glDisable(GL_SCISSOR_TEST);
+    static const float esquinas[] = { 0,0, 1,0, 0,1, 1,1 };
+    p_glUseProgram(prog2);
+    p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, esquinas);
+    p_glEnableVertexAttribArray(0);
+
+    static int giro = 0;
+    Imagen_(variante);
+    Cuadro(82, 940, 82 + 450 * p / 100.0f, 966, 0, 1, 1); // relleno de la barra
+    Imagen_(3);
+    Imagen_(4 + (++giro % 8));
+    if(osc > 0) Cuadro(0, 0, pantalla->ancho * 1080.0f / pantalla->alto, 1080, 0, 0, osc);
+
+    p_glBindBuffer(GL_ARRAY_BUFFER, bufAntes);
+    if(p_glBindVertexArray) p_glBindVertexArray(vao);
+    p_glBindTexture(GL_TEXTURE_2D, texAntes);
+    p_glActiveTexture(activa);
+    p_glUseProgram(progAntes);
+    if(!mezcla) p_glDisable(GL_BLEND);
+    if(prof) p_glEnable(GL_DEPTH_TEST);
+    if(cara) p_glEnable(GL_CULL_FACE);
+    if(tijera) p_glEnable(GL_SCISSOR_TEST);
+}
+
+static float avance = 0, oscuro = 0;
+
 static unsigned int (*Mostrar)(void*, void*);
 static unsigned int HookOf_Mostrar(void* display, void* superficie)
 {
-    if(filtrar) { filtrar = false; Filtro(); }
+    if(filtrar) { filtrar = false; Dibujos(avance, oscuro); Filtro(); }
     return Mostrar(display, superficie);
 }
 
@@ -318,26 +389,13 @@ DECL_HOOKv(BarraDeCarga)
     float p = *porcentaje;
     if(p < 0) p = 0;
     if(p > 100) p = 100;
-    float e = pantalla->alto / 1080.0f;
-    Poner(variante);
-    CRect lleno = { 82 * e, 940 * e, (82 + 450 * p / 100.0f) * e, 966 * e };
-    CRGBA blanco = { 255, 255, 255, 255 };
-    DrawRect(lleno, blanco);
-    Poner(3);
-    static int giro = 0;
-    Poner(4 + (++giro % 8));
-
     // difuminado al empezar y al terminar (imagen y ruido)
     float osc = 0;
     if(p < 12.0f) osc = 1.0f - p / 12.0f;
     else if(p > 85.0f) osc = (p - 85.0f) / 15.0f;
     nivel = 1.0f - osc;
-    if(osc > 0)
-    {
-        CRect todo = { 0, 0, (float)pantalla->ancho, (float)pantalla->alto };
-        CRGBA negro = { 0, 0, 0, (uint8_t)(255 * osc) };
-        DrawRect(todo, negro);
-    }
+    avance = p;
+    oscuro = osc;
     filtrar = true;
 }
 
@@ -351,15 +409,6 @@ extern "C" void OnModLoad()
     if(!juego) return;
     BUSCAR(pantalla, "RsGlobal")
     BUSCAR(porcentaje, "_ZN14CLoadingScreen15m_PercentLoadedE")
-    BUSCAR(DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA")
-    BUSCAR(Dibujar, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA")
-    BUSCAR(CrearImagen, "_Z13RwImageCreateiii")
-    BUSCAR(ReservarPixeles, "_Z21RwImageAllocatePixelsP7RwImage")
-    BUSCAR(FormatoRaster, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_")
-    BUSCAR(CrearRaster, "_Z14RwRasterCreateiiii")
-    BUSCAR(CopiarARaster, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage")
-    BUSCAR(CrearTextura, "_Z15RwTextureCreateP8RwRaster")
-    BUSCAR(BorrarImagen, "_Z14RwImageDestroyP7RwImage")
     uintptr_t carga = aml->GetSym(juego, "_ZN14CLoadingScreen16RenderLoadingBarEv");
     uintptr_t barra = aml->GetSym(juego, "_ZN9CSprite2d12DrawBarChartEffthfahh5CRGBAS0_");
     if(!carga || !barra) return;
@@ -370,5 +419,5 @@ extern "C" void OnModLoad()
     if(mostrar) aml->Hook(mostrar, (void*)HookOf_Mostrar, (void**)&Mostrar);
     pthread_t hilo;
     pthread_create(&hilo, nullptr, Vigilante, nullptr);
-    logger->Info("Carga Omi Was 1.0 cargada");
+    logger->Info("Carga Omi Was 1.1 cargada");
 }
