@@ -1,103 +1,374 @@
-// Pantalla de carga Grove v0.1 (GTA SA 2.10 arm64)
+// Pantalla de carga Omi Was v1.0 (GTA SA 2.10 arm64)
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <math.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <SLES/OpenSLES.h>
+#include <GLES2/gl2.h>
 
-MYMOD(com.grove.carga, GroveCarga, 0.1, Grove)
+MYMOD(com.grove.carga, OmiWasCarga, 1.0, OmiWas)
 
 struct CRect { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
 struct RsGlobalInicio { const char* nombre; int ancho; int alto; };
+struct RwImagen { int flags, ancho, alto, prof, stride; uint8_t* pixeles; void* paleta; };
+struct Sprite { void* textura; int x, y, w, h; };
 
-static void (*DrawRect)(const CRect&, const CRGBA&) = nullptr;
-static RsGlobalInicio* pantalla = nullptr;
-static float* porcentaje = nullptr; // 0 a 100
-static bool dentroDeCarga = false;
-static int cuadro = 0;
+static RsGlobalInicio* pantalla;
+static float* porcentaje;
+static void (*DrawRect)(const CRect&, const CRGBA&);
+static void (*Dibujar)(void*, const CRect&, const CRGBA&);
+static RwImagen* (*CrearImagen)(int, int, int);
+static RwImagen* (*ReservarPixeles)(RwImagen*);
+static int (*FormatoRaster)(RwImagen*, int, int*, int*, int*, int*);
+static void* (*CrearRaster)(int, int, int, int);
+static void* (*CopiarARaster)(void*, RwImagen*);
+static void* (*CrearTextura)(void*);
+static int (*BorrarImagen)(RwImagen*);
 
-static void Caja(float x1, float y1, float x2, float y2, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+// 0 firma, 1 Grove St, 2 Vinewood, 3 marco de la barra, 4-11 circulo girando
+static Sprite s[12];
+static int estado = 0, variante = -1;
+static volatile long ultimoDibujo = 0;
+static volatile float nivel = 1.0f;
+static bool dentro = false, filtrar = false;
+
+static long Milis()
 {
-    CRect c = { x1, y1, x2, y2 };
-    CRGBA color = { r, g, b, a };
-    DrawRect(c, color);
+    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)(t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
 
-// Barra plana con dientes de sierra y glitch
-static void MiBarra(float p)
+static bool Cargar()
 {
-    float W = (float)pantalla->ancho, H = (float)pantalla->alto;
-    float x1 = W * 0.15f, x2 = W * 0.85f, y1 = H * 0.86f, y2 = H * 0.91f;
-    float fin = x1 + (x2 - x1) * p / 100.0f;
-    float b = H / 270.0f;
-
-    // marco y fondo
-    Caja(x1 - b * 2, y1 - b * 2, x2 + b * 2, y2 + b * 2, 74, 190, 70, 255);
-    Caja(x1 - b, y1 - b, x2 + b, y2 + b, 5, 12, 6, 255);
-
-    const int N = 18;
-    float h = (y2 - y1) / N, diente = (y2 - y1) * 0.35f;
-    for(int i = 0; i < N; ++i)
+    FILE* f = fopen("/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/carga.dat", "rb");
+    if(!f) f = fopen("/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/carga.dat", "rb");
+    if(!f) { logger->Error("No encuentro files/carga.dat"); return false; }
+    int n = 0;
+    if(fread(&n, 4, 1, f) != 1 || n != 12) { fclose(f); return false; }
+    for(int i = 0; i < n; ++i)
     {
-        float k = (i % 6) / 5.0f;
-        float mover = 0;
-        if(cuadro % 9 < 2 && (i / 3 + cuadro) % 3 == 0) mover = b * 5;
-        float der = fin - diente + k * diente + mover;
-        if(der > x2) der = x2;
-        if(der <= x1) continue;
-        float ya = y1 + i * h;
-        if(mover != 0) Caja(x1 + mover * 2, ya, der + mover, ya + h, 30, 200, 255, 130);
-        Caja(x1, ya, der, ya + h, 74, 190, 70, 255);
+        int c[4];
+        if(fread(c, 4, 4, f) != 4) { fclose(f); return false; }
+        RwImagen* im = CrearImagen(c[2], c[3], 32);
+        if(!im || !ReservarPixeles(im)) { fclose(f); return false; }
+        for(int fila = 0; fila < c[3]; ++fila)
+            if(fread(im->pixeles + (c[3] - 1 - fila) * im->stride, 4, c[2], f) != (size_t)c[2]) { fclose(f); return false; }
+        int w, h, d, formato;
+        FormatoRaster(im, 4, &w, &h, &d, &formato);
+        void* raster = CrearRaster(w, h, d, formato);
+        if(!raster) { fclose(f); return false; }
+        CopiarARaster(raster, im);
+        BorrarImagen(im);
+        s[i] = { CrearTextura(raster), c[0], c[1], c[2], c[3] };
     }
+    fclose(f);
+    return true;
 }
 
-// Oscurece al empezar y justo antes de terminar
-static void Difuminado(float p)
+static void Poner(int i)
 {
-    float a = 0;
-    if(p < 12.0f) a = 1.0f - p / 12.0f;
-    else if(p > 85.0f) a = (p - 85.0f) / 15.0f;
-    if(a <= 0) return;
-    if(a > 1) a = 1;
-    Caja(0, 0, (float)pantalla->ancho, (float)pantalla->alto, 0, 0, 0, (uint8_t)(a * 255));
+    float e = pantalla->alto / 1080.0f;
+    CRect r = { s[i].x * e, s[i].y * e, (s[i].x + s[i].w) * e, (s[i].y + s[i].h) * e };
+    CRGBA blanco = { 255, 255, 255, 255 };
+    Dibujar(&s[i].textura, r, blanco);
 }
 
-// Oculta la barra original solo durante la carga
+// ---- Ruido de VHS ----
+static SLPlayItf reproductor = nullptr;
+static SLVolumeItf volumen = nullptr;
+
+static bool CrearMusica()
+{
+    const char* rutas[] = {
+        "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/carga_vhs.wav",
+        "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/carga_vhs.wav" };
+    const char* ruta = access(rutas[0], R_OK) == 0 ? rutas[0] : rutas[1];
+    if(access(ruta, R_OK) != 0) { logger->Error("No encuentro files/carga_vhs.wav"); return false; }
+    static char uri[256];
+    snprintf(uri, sizeof(uri), "file://%s", ruta);
+
+    void* lib = dlopen("libOpenSLES.so", RTLD_NOW);
+    if(!lib) return false;
+    typedef SLresult (*Crear)(SLObjectItf*, SLuint32, const SLEngineOption*, SLuint32, const SLInterfaceID*, const SLboolean*);
+    Crear crear = (Crear)dlsym(lib, "slCreateEngine");
+    SLInterfaceID* idMotor = (SLInterfaceID*)dlsym(lib, "SL_IID_ENGINE");
+    SLInterfaceID* idPlay = (SLInterfaceID*)dlsym(lib, "SL_IID_PLAY");
+    SLInterfaceID* idSeek = (SLInterfaceID*)dlsym(lib, "SL_IID_SEEK");
+    SLInterfaceID* idVol = (SLInterfaceID*)dlsym(lib, "SL_IID_VOLUME");
+    if(!idVol) return false;
+    if(!crear || !idMotor || !idPlay || !idSeek) return false;
+
+    SLObjectItf motor, mezcla, jugador;
+    SLEngineItf m;
+    if(crear(&motor, 0, nullptr, 0, nullptr, nullptr) != SL_RESULT_SUCCESS) return false;
+    if((*motor)->Realize(motor, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS) return false;
+    (*motor)->GetInterface(motor, *idMotor, &m);
+    if((*m)->CreateOutputMix(m, &mezcla, 0, nullptr, nullptr) != SL_RESULT_SUCCESS) return false;
+    (*mezcla)->Realize(mezcla, SL_BOOLEAN_FALSE);
+
+    SLDataLocator_URI origen = { SL_DATALOCATOR_URI, (SLchar*)uri };
+    SLDataFormat_MIME formato = { SL_DATAFORMAT_MIME, nullptr, SL_CONTAINERTYPE_UNSPECIFIED };
+    SLDataSource fuente = { &origen, &formato };
+    SLDataLocator_OutputMix salida = { SL_DATALOCATOR_OUTPUTMIX, mezcla };
+    SLDataSink destino = { &salida, nullptr };
+    const SLInterfaceID ids[] = { *idSeek, *idVol };
+    const SLboolean req[] = { SL_BOOLEAN_TRUE, SL_BOOLEAN_TRUE };
+    if((*m)->CreateAudioPlayer(m, &jugador, &fuente, &destino, 2, ids, req) != SL_RESULT_SUCCESS) return false;
+    if((*jugador)->Realize(jugador, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS) return false;
+    SLSeekItf bucle;
+    (*jugador)->GetInterface(jugador, *idSeek, &bucle);
+    (*bucle)->SetLoop(bucle, SL_BOOLEAN_TRUE, 0, SL_TIME_UNKNOWN);
+    (*jugador)->GetInterface(jugador, *idPlay, &reproductor);
+    (*jugador)->GetInterface(jugador, *idVol, &volumen);
+    return true;
+}
+
+static void* Vigilante(void*)
+{
+    bool sonando = false, listo = false, fallo = false;
+    for(;;)
+    {
+        usleep(100000);
+        bool cargando = ultimoDibujo != 0 && Milis() - ultimoDibujo < 2500;
+        if(cargando && !listo && !fallo) { listo = CrearMusica(); fallo = !listo; }
+        if(!listo) continue;
+        float v = nivel;
+        (*volumen)->SetVolumeLevel(volumen, v > 0.001f ? (SLmillibel)(2000.0f * log10f(v)) : SL_MILLIBEL_MIN);
+        if(cargando == sonando) continue;
+        sonando = cargando;
+        (*reproductor)->SetPlayState(reproductor, sonando ? SL_PLAYSTATE_PLAYING : SL_PLAYSTATE_PAUSED);
+    }
+    return nullptr;
+}
+
+// ---- Filtro de cinta sobre TODA la pantalla ----
+#define GL(f) static decltype(&f) p_##f = nullptr;
+#define LISTA GL(glGetIntegerv) GL(glIsEnabled) GL(glEnable) GL(glDisable) GL(glCreateShader) GL(glShaderSource) \
+    GL(glCompileShader) GL(glGetShaderiv) GL(glCreateProgram) GL(glAttachShader) GL(glBindAttribLocation) GL(glLinkProgram) \
+    GL(glGetProgramiv) GL(glUseProgram) GL(glGetUniformLocation) GL(glUniform1f) GL(glUniform1i) GL(glGenTextures) \
+    GL(glBindTexture) GL(glTexParameteri) GL(glActiveTexture) GL(glCopyTexImage2D) GL(glBindBuffer) GL(glBindFramebuffer) \
+    GL(glVertexAttribPointer) GL(glEnableVertexAttribArray) GL(glDisableVertexAttribArray) GL(glGetVertexAttribiv) \
+    GL(glGetVertexAttribPointerv) GL(glDrawArrays) GL(glViewport) GL(glColorMask) GL(glGetBooleanv)
+LISTA
+#undef GL
+static void (*p_glBindVertexArray)(GLuint) = nullptr;
+
+static bool CargarGL()
+{
+    void* lib = dlopen("libGLESv2.so", RTLD_NOW);
+    if(!lib) return false;
+    bool ok = true;
+#define GL(f) p_##f = (decltype(&f))dlsym(lib, #f); if(!p_##f) ok = false;
+    LISTA
+#undef GL
+    p_glBindVertexArray = (void (*)(GLuint))dlsym(lib, "glBindVertexArray");
+    return ok;
+}
+
+static const char* VS =
+    "attribute vec2 p; varying vec2 uv;"
+    "void main(){ uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
+static const char* FS =
+    "precision mediump float; varying vec2 uv; uniform sampler2D tex; uniform float t;"
+    "float azar(vec2 c){ return fract(sin(dot(c, vec2(12.9898, 78.233))) * 43758.5453); }"
+    "void main(){"
+    " vec2 c = uv; float fila = floor(c.y * 240.0); float q = floor(t * 18.0);"
+    " c.x += (azar(vec2(fila, q)) - 0.5) * 0.0022;"             // temblor de cinta
+    " float golpe = step(mod(t, 7.0), 0.22);"                    // interferencia cada 7 s
+    " float tira = azar(vec2(floor(c.y * 45.0), q));"
+    " c.x += golpe * (tira - 0.5) * 0.12;"
+    " float d = 0.0035 + golpe * 0.008;"                          // colores separados
+    " vec3 m = vec3(texture2D(tex, c + vec2(d, 0.0)).r, texture2D(tex, c).g, texture2D(tex, c - vec2(d, 0.0)).b);"
+    " float gris = dot(m, vec3(0.3, 0.59, 0.11));"
+    " vec3 col = mix(m, vec3(gris), 0.85);"
+    " col = col * 0.93 + 0.035;"
+    " col *= 0.92 + 0.08 * step(1.0, mod(gl_FragCoord.y, 4.0));"  // lineas
+    " col += (azar(uv * 731.0 + q) - 0.5) * 0.10;"               // grano
+    " col += golpe * step(0.72, tira) * azar(vec2(floor(uv.x * 260.0), fila)) * 0.45;"
+    " vec2 v = uv - 0.5; col *= 1.0 - dot(v, v) * 0.55;"          // vineta suave
+    " gl_FragColor = vec4(col, 1.0); }";
+
+static GLuint Compilar(GLenum tipo, const char* codigo)
+{
+    GLuint sh = p_glCreateShader(tipo);
+    p_glShaderSource(sh, 1, &codigo, nullptr);
+    p_glCompileShader(sh);
+    GLint ok = 0; p_glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    return ok ? sh : 0;
+}
+
+static void Filtro()
+{
+    static int listo = 0;
+    static GLuint prog = 0, textura = 0;
+    static GLint uTex, uT;
+    if(listo < 0) return;
+    if(listo == 0)
+    {
+        listo = -1;
+        if(!CargarGL()) return;
+        GLuint v = Compilar(GL_VERTEX_SHADER, VS), f = Compilar(GL_FRAGMENT_SHADER, FS);
+        if(!v || !f) { logger->Error("No compila el filtro"); return; }
+        prog = p_glCreateProgram();
+        p_glAttachShader(prog, v); p_glAttachShader(prog, f);
+        p_glBindAttribLocation(prog, 0, "p");
+        p_glLinkProgram(prog);
+        GLint ok = 0; p_glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if(!ok) return;
+        uTex = p_glGetUniformLocation(prog, "tex");
+        uT = p_glGetUniformLocation(prog, "t");
+        p_glGenTextures(1, &textura);
+        listo = 1;
+    }
+
+    // guardar el estado del juego
+    GLint progAntes, activa, texAntes, bufAntes, fbo, vista[4], vao = 0;
+    GLboolean mascara[4];
+    p_glGetIntegerv(GL_CURRENT_PROGRAM, &progAntes);
+    p_glGetIntegerv(GL_ACTIVE_TEXTURE, &activa);
+    p_glActiveTexture(GL_TEXTURE0);
+    p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texAntes);
+    if(p_glBindVertexArray) { p_glGetIntegerv(0x85B5, &vao); p_glBindVertexArray(0); }
+    p_glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bufAntes);
+    p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+    p_glGetIntegerv(GL_VIEWPORT, vista);
+    p_glGetBooleanv(GL_COLOR_WRITEMASK, mascara);
+    GLint aOn, aTam, aTipo, aNorm, aPaso, aBuf; void* aPtr = nullptr;
+    p_glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &aOn);
+    p_glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &aTam);
+    p_glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &aTipo);
+    p_glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &aNorm);
+    p_glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &aPaso);
+    p_glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &aBuf);
+    p_glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &aPtr);
+    const GLenum ajustes[] = { GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST };
+    GLboolean estaba[5];
+    for(int i = 0; i < 5; ++i) { estaba[i] = p_glIsEnabled(ajustes[i]); p_glDisable(ajustes[i]); }
+
+    // copiar la pantalla ya dibujada y pintarla con el filtro
+    int W = pantalla->ancho, H = pantalla->alto;
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    p_glViewport(0, 0, W, H);
+    p_glColorMask(1, 1, 1, 1);
+    p_glBindTexture(GL_TEXTURE_2D, textura);
+    p_glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, W, H, 0);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    static const float cuadro[] = { -1,-1, 1,-1, -1,1, 1,1 };
+    p_glUseProgram(prog);
+    p_glUniform1i(uTex, 0);
+    p_glUniform1f(uT, (Milis() % 70000) / 1000.0f);
+    p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, cuadro);
+    p_glEnableVertexAttribArray(0);
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    // devolver todo como estaba
+    p_glBindBuffer(GL_ARRAY_BUFFER, aBuf);
+    p_glVertexAttribPointer(0, aTam, aTipo, aNorm, aPaso, aPtr);
+    if(!aOn) p_glDisableVertexAttribArray(0);
+    p_glBindBuffer(GL_ARRAY_BUFFER, bufAntes);
+    if(p_glBindVertexArray) p_glBindVertexArray(vao);
+    p_glBindTexture(GL_TEXTURE_2D, texAntes);
+    p_glActiveTexture(activa);
+    p_glUseProgram(progAntes);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    p_glViewport(vista[0], vista[1], vista[2], vista[3]);
+    p_glColorMask(mascara[0], mascara[1], mascara[2], mascara[3]);
+    for(int i = 0; i < 5; ++i) if(estaba[i]) p_glEnable(ajustes[i]);
+}
+
+static unsigned int (*Mostrar)(void*, void*);
+static unsigned int HookOf_Mostrar(void* display, void* superficie)
+{
+    if(filtrar) { filtrar = false; Filtro(); }
+    return Mostrar(display, superficie);
+}
+
+// Quita la barra original solo durante la carga
 DECL_HOOKv(BarraOriginal, float x, float y, uint16_t w, uint8_t h, float prog,
            int8_t a, uint8_t b, uint8_t c, CRGBA c1, CRGBA c2)
 {
-    if(dentroDeCarga) return;
+    if(dentro) return;
     BarraOriginal(x, y, w, h, prog, a, b, c, c1, c2);
 }
 
 DECL_HOOKv(BarraDeCarga)
 {
-    dentroDeCarga = true;
+    dentro = true;
     BarraDeCarga();
-    dentroDeCarga = false;
+    dentro = false;
+    if(estado == 0) estado = Cargar() ? 1 : -1;
+    if(estado != 1) return;
+
+    // cada carga nueva cambia el dibujo de arriba
+    if(variante < 0) variante = (int)(time(nullptr) % 3);
+    else if(Milis() - ultimoDibujo > 5000) variante = (variante + 1) % 3;
+    ultimoDibujo = Milis();
 
     float p = *porcentaje;
     if(p < 0) p = 0;
     if(p > 100) p = 100;
-    ++cuadro;
-    MiBarra(p);
-    Difuminado(p);
+    float e = pantalla->alto / 1080.0f;
+    Poner(variante);
+    CRect lleno = { 82 * e, 940 * e, (82 + 450 * p / 100.0f) * e, 966 * e };
+    CRGBA blanco = { 255, 255, 255, 255 };
+    DrawRect(lleno, blanco);
+    Poner(3);
+    static int giro = 0;
+    Poner(4 + (++giro % 8));
+
+    // difuminado al empezar y al terminar (imagen y ruido)
+    float osc = 0;
+    if(p < 12.0f) osc = 1.0f - p / 12.0f;
+    else if(p > 85.0f) osc = (p - 85.0f) / 15.0f;
+    nivel = 1.0f - osc;
+    if(osc > 0)
+    {
+        CRect todo = { 0, 0, (float)pantalla->ancho, (float)pantalla->alto };
+        CRGBA negro = { 0, 0, 0, (uint8_t)(255 * osc) };
+        DrawRect(todo, negro);
+    }
+    filtrar = true;
 }
+
+#define BUSCAR(var, nombre) var = (decltype(+(var)))aml->GetSym(juego, nombre); \
+    if(!var) { logger->Error("Falta " nombre); return; }
 
 extern "C" void OnModLoad()
 {
-    logger->SetTag("GroveCarga");
+    logger->SetTag("OmiWasCarga");
     void* juego = aml->GetLibHandle("libGTASA.so");
     if(!juego) return;
-
-    DrawRect = (void (*)(const CRect&, const CRGBA&))aml->GetSym(juego, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
-    pantalla = (RsGlobalInicio*)aml->GetSym(juego, "RsGlobal");
-    porcentaje = (float*)aml->GetSym(juego, "_ZN14CLoadingScreen15m_PercentLoadedE");
+    BUSCAR(pantalla, "RsGlobal")
+    BUSCAR(porcentaje, "_ZN14CLoadingScreen15m_PercentLoadedE")
+    BUSCAR(DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA")
+    BUSCAR(Dibujar, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA")
+    BUSCAR(CrearImagen, "_Z13RwImageCreateiii")
+    BUSCAR(ReservarPixeles, "_Z21RwImageAllocatePixelsP7RwImage")
+    BUSCAR(FormatoRaster, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_")
+    BUSCAR(CrearRaster, "_Z14RwRasterCreateiiii")
+    BUSCAR(CopiarARaster, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage")
+    BUSCAR(CrearTextura, "_Z15RwTextureCreateP8RwRaster")
+    BUSCAR(BorrarImagen, "_Z14RwImageDestroyP7RwImage")
     uintptr_t carga = aml->GetSym(juego, "_ZN14CLoadingScreen16RenderLoadingBarEv");
     uintptr_t barra = aml->GetSym(juego, "_ZN9CSprite2d12DrawBarChartEffthfahh5CRGBAS0_");
-    if(!DrawRect || !pantalla || !porcentaje || !carga || !barra)
-    { logger->Error("Faltan funciones"); return; }
-
+    if(!carga || !barra) return;
     HOOK(BarraOriginal, barra);
     HOOK(BarraDeCarga, carga);
-    logger->Info("Pantalla de carga Grove cargada");
+    void* egl = dlopen("libEGL.so", RTLD_NOW);
+    void* mostrar = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
+    if(mostrar) aml->Hook(mostrar, (void*)HookOf_Mostrar, (void**)&Mostrar);
+    pthread_t hilo;
+    pthread_create(&hilo, nullptr, Vigilante, nullptr);
+    logger->Info("Carga Omi Was 1.0 cargada");
 }
