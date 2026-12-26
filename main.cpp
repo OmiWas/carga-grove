@@ -1,4 +1,4 @@
-// Pantalla de carga Omi Was v1.2 (GTA SA 2.10 arm64)
+// Pantalla de carga Omi Was v1.3 (GTA SA 2.10 arm64)
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <stdint.h>
@@ -12,7 +12,7 @@
 #include <SLES/OpenSLES.h>
 #include <GLES2/gl2.h>
 
-MYMOD(com.grove.carga, OmiWasCarga, 1.2, OmiWas)
+MYMOD(com.grove.carga, OmiWasCarga, 1.3, OmiWas)
 
 struct CRect { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
@@ -46,7 +46,8 @@ static long Milis()
 }
 
 struct Imagen { int x, y, w, h; uint8_t* pix; unsigned int tex; };
-static Imagen img[12];
+static Imagen img[18]; // 12-17: fondos a pantalla completa
+static int fondo = 0;
 
 static bool Cargar()
 {
@@ -54,7 +55,7 @@ static bool Cargar()
     if(!f) f = fopen("/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/carga.dat", "rb");
     if(!f) { logger->Error("No encuentro files/carga.dat"); return false; }
     int n = 0;
-    if(fread(&n, 4, 1, f) != 1 || n != 12) { fclose(f); return false; }
+    if(fread(&n, 4, 1, f) != 1 || n != 18) { fclose(f); return false; }
     for(int i = 0; i < n; ++i)
     {
         int d[4];
@@ -316,11 +317,12 @@ static void Dibujos(float p, float osc)
         uR = p_glGetUniformLocation(prog2, "r");
         uColor = p_glGetUniformLocation(prog2, "color");
         uUsa = p_glGetUniformLocation(prog2, "usa");
-        for(int i = 0; i < 12; ++i)
+        for(int i = 0; i < 18; ++i)
         {
             p_glGenTextures(1, &img[i].tex);
             p_glBindTexture(GL_TEXTURE_2D, img[i].tex);
             p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img[i].w, img[i].h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img[i].pix);
+            free(img[i].pix); img[i].pix = nullptr;
             p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -339,6 +341,7 @@ static void Dibujos(float p, float osc)
     p_glEnableVertexAttribArray(0);
 
     static int giro = 0;
+    Cuadro(0, 0, pantalla->ancho * 1080.0f / pantalla->alto, 1080, img[12 + fondo].tex, 1, 1);
     {
         // logo grande, centrado y un poco transparente
         static const float ancho[3] = { 340, 630, 720 }, alto[3] = { 265, 412, 360 };
@@ -392,6 +395,12 @@ DECL_HOOKv(BarraDeCarga)
     // cada carga nueva cambia el dibujo de arriba
     if(variante < 0) variante = (int)(time(nullptr) % 3);
     else if(Milis() - ultimoDibujo > 5000) variante = (variante + 1) % 3;
+    static bool elegido = false;
+    if(!elegido || Milis() - ultimoDibujo > 5000)
+    {
+        fondo = elegido ? (fondo + 1) % 6 : (int)(time(nullptr) % 6);
+        elegido = true;
+    }
     ultimoDibujo = Milis();
 
     float p = *porcentaje;
@@ -427,5 +436,5 @@ extern "C" void OnModLoad()
     if(mostrar) aml->Hook(mostrar, (void*)HookOf_Mostrar, (void**)&Mostrar);
     pthread_t hilo;
     pthread_create(&hilo, nullptr, Vigilante, nullptr);
-    logger->Info("Carga Omi Was 1.2 cargada");
+    logger->Info("Carga Omi Was 1.3 cargada");
 }
