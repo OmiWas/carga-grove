@@ -1,4 +1,4 @@
-// Pantalla de carga Omi Was v1.1 (GTA SA 2.10 arm64)
+// Pantalla de carga Omi Was v1.2 (GTA SA 2.10 arm64)
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <stdint.h>
@@ -12,7 +12,7 @@
 #include <SLES/OpenSLES.h>
 #include <GLES2/gl2.h>
 
-MYMOD(com.grove.carga, OmiWasCarga, 1.1, OmiWas)
+MYMOD(com.grove.carga, OmiWasCarga, 1.2, OmiWas)
 
 struct CRect { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
@@ -339,7 +339,15 @@ static void Dibujos(float p, float osc)
     p_glEnableVertexAttribArray(0);
 
     static int giro = 0;
-    Imagen_(variante);
+    {
+        // logo grande, centrado y un poco transparente
+        static const float ancho[3] = { 340, 630, 720 }, alto[3] = { 265, 412, 360 };
+        float tam = 1000.0f / ancho[variante];
+        if(600.0f / alto[variante] < tam) tam = 600.0f / alto[variante];
+        float centro = pantalla->ancho * 540.0f / pantalla->alto;
+        float x = centro - ancho[variante] * tam / 2, y = 500 - alto[variante] * tam / 2;
+        Cuadro(x, y, x + img[variante].w * tam, y + img[variante].h * tam, img[variante].tex, 1, 0.7f);
+    }
     Cuadro(82, 940, 82 + 450 * p / 100.0f, 966, 0, 1, 1); // relleno de la barra
     Imagen_(3);
     Imagen_(4 + (++giro % 8));
@@ -419,5 +427,5 @@ extern "C" void OnModLoad()
     if(mostrar) aml->Hook(mostrar, (void*)HookOf_Mostrar, (void**)&Mostrar);
     pthread_t hilo;
     pthread_create(&hilo, nullptr, Vigilante, nullptr);
-    logger->Info("Carga Omi Was 1.1 cargada");
+    logger->Info("Carga Omi Was 1.2 cargada");
 }
