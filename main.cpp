@@ -1,4 +1,4 @@
-// Pantalla de carga Omi Was v1.3 (GTA SA 2.10 arm64)
+// Pantalla de carga Omi Was v1.4 (GTA SA 2.10 arm64)
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <stdint.h>
@@ -12,7 +12,7 @@
 #include <SLES/OpenSLES.h>
 #include <GLES2/gl2.h>
 
-MYMOD(com.grove.carga, OmiWasCarga, 1.3, OmiWas)
+MYMOD(com.grove.carga, OmiWasCarga, 1.4, OmiWas)
 
 struct CRect { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
@@ -340,7 +340,6 @@ static void Dibujos(float p, float osc)
     p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, esquinas);
     p_glEnableVertexAttribArray(0);
 
-    static int giro = 0;
     Cuadro(0, 0, pantalla->ancho * 1080.0f / pantalla->alto, 1080, img[12 + fondo].tex, 1, 1);
     {
         // logo grande, centrado y un poco transparente
@@ -353,7 +352,7 @@ static void Dibujos(float p, float osc)
     }
     Cuadro(82, 940, 82 + 450 * p / 100.0f, 966, 0, 1, 1); // relleno de la barra
     Imagen_(3);
-    Imagen_(4 + (++giro % 8));
+    Imagen_(4 + (int)((Milis() / 90) % 8)); // gira segun el tiempo
     if(osc > 0) Cuadro(0, 0, pantalla->ancho * 1080.0f / pantalla->alto, 1080, 0, 0, osc);
 
     p_glBindBuffer(GL_ARRAY_BUFFER, bufAntes);
@@ -372,7 +371,9 @@ static float avance = 0, oscuro = 0;
 static unsigned int (*Mostrar)(void*, void*);
 static unsigned int HookOf_Mostrar(void* display, void* superficie)
 {
-    if(filtrar) { filtrar = false; Dibujos(avance, oscuro); Filtro(); }
+    // se dibuja en TODOS los cuadros mientras dura la carga, para que no se asome la original
+    long espera = avance >= 99.0f ? 300 : 2500;
+    if(ultimoDibujo != 0 && Milis() - ultimoDibujo < espera) { Dibujos(avance, oscuro); Filtro(); }
     return Mostrar(display, superficie);
 }
 
@@ -382,6 +383,13 @@ DECL_HOOKv(BarraOriginal, float x, float y, uint16_t w, uint8_t h, float prog,
 {
     if(dentro) return;
     BarraOriginal(x, y, w, h, prog, a, b, c, c1, c2);
+}
+
+// la imagen original tambien cuenta como carga
+DECL_HOOKv(ImagenOriginal)
+{
+    ImagenOriginal();
+    if(estado == 1 && ultimoDibujo != 0 && avance < 99.0f) ultimoDibujo = Milis();
 }
 
 DECL_HOOKv(BarraDeCarga)
@@ -431,10 +439,12 @@ extern "C" void OnModLoad()
     if(!carga || !barra) return;
     HOOK(BarraOriginal, barra);
     HOOK(BarraDeCarga, carga);
+    uintptr_t splash = aml->GetSym(juego, "_ZN14CLoadingScreen12RenderSplashEv");
+    if(splash) { HOOK(ImagenOriginal, splash); }
     void* egl = dlopen("libEGL.so", RTLD_NOW);
     void* mostrar = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
     if(mostrar) aml->Hook(mostrar, (void*)HookOf_Mostrar, (void**)&Mostrar);
     pthread_t hilo;
     pthread_create(&hilo, nullptr, Vigilante, nullptr);
-    logger->Info("Carga Omi Was 1.3 cargada");
+    logger->Info("Carga Omi Was 1.4 cargada");
 }
